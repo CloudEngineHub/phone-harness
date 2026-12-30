@@ -73,6 +73,7 @@ class HelpAndFlags(unittest.TestCase):
             "start": "--for",
             "stop": "--all",
             "ls": "--json",
+            "stealth": "--json",
             "show": "--json",
             "use": "SID",
             "watch": "--print",

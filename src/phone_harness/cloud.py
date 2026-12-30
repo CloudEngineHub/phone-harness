@@ -1538,6 +1538,9 @@ def _inline_running(entries, rows, sessions, used, blob, mine):
         row["targeted"] = match.get("id") == mine
 
 
+_STEALTH_FIELDS = ("session_mode", "stealth_allowed", "stealth")
+
+
 def _ls_rows(me, sessions):
     """One row per catalog entry, with a live session inlined when it is that
     phone. Sessions that match nothing still appear, after the catalog."""
@@ -1559,7 +1562,7 @@ def _ls_rows(me, sessions):
                 match = s
                 used.add(s["id"])
                 break
-        rows.append({
+        row = {
             "label": entry.get("label") or "",
             "platform": entry.get("platform"),
             "id": entry.get("id") or entry.get("device_id") or entry.get("profile_id"),
@@ -1567,7 +1570,10 @@ def _ls_rows(me, sessions):
             "temporary": bool(entry.get("temporary")),
             "session": session_blob(match) if match else None,
             "targeted": bool(match and match.get("id") == mine),
-        })
+        }
+        if row["platform"] == "ios":
+            row.update({key: entry[key] for key in _STEALTH_FIELDS if key in entry})
+        rows.append(row)
     _inline_running(catalog, rows, sessions, used, session_blob, mine)
     for s in sessions:
         if s.get("id") in used:
@@ -1594,10 +1600,13 @@ def _format_ls(rows):
     the previous line shape when every value is short.
     """
     header = ["", "LABEL", "PLATFORM", "ID", "STATE", "NOTE", "SESSION", "LEFT"]
+    show_stealth = any(key in row for row in rows for key in _STEALTH_FIELDS)
+    if show_stealth:
+        header += ["SAVED MODE", "STEALTH ACCESS"]
     body = []
     for row in rows:
         sess = row.get("session") or {}
-        body.append([
+        cells = [
             "*" if row.get("targeted") else "",
             str(row.get("label") or ""),
             str(row.get("platform") or ""),
@@ -1606,7 +1615,14 @@ def _format_ls(rows):
             "temporary" if row.get("temporary") else "",
             str(sess.get("id") or "-"),
             str(sess.get("left") or ""),
-        ])
+        ]
+        if show_stealth:
+            mode = row.get("session_mode")
+            if not mode and "stealth" in row:
+                mode = "stealth" if row["stealth"] else "normal"
+            access = {True: "allowed", False: "disabled"}.get(row.get("stealth_allowed"), "")
+            cells += [mode or "", access]
+        body.append(cells)
     if not body:
         return ""
     widths = [max(len(header[i]), *(len(cells[i]) for cells in body)) for i in range(len(header))]
@@ -2273,6 +2289,51 @@ def _reservations(args):
     return 0
 
 
+# --- Stealth -----------------------------------------------------------------
+
+STEALTH_USAGE = "Usage: phone-harness cloud stealth [DEVICE] [on|off|status] [--json]"
+
+
+def _stealth(args):
+    as_json = _flag(args, "--json")
+    action = args.pop() if args and args[-1] in ("on", "off", "status") else "status"
+    if len(args) > 1 or any(arg.startswith("-") for arg in args):
+        sys.exit(STEALTH_USAGE)
+
+    entry = _iphone(args[0] if args else None)
+    path = f"/me/devices/{urllib.parse.quote(str(entry['id']), safe='')}/stealth"
+    try:
+        if action == "status":
+            found = _api("GET", path)
+        else:
+            found = _api("PUT", path, {"mode": "stealth" if action == "on" else "normal"})
+    except CloudError as e:
+        if e.status == 403:
+            sys.exit("Stealth access is disabled for this iPhone. Ask an administrator to enable it.")
+        raise
+    if as_json:
+        print(json.dumps(found, indent=2))
+        return 0
+
+    print(f"Stealth settings for {_iphone_words(entry.get('label'))} ({entry['id']})")
+    rows = []
+    if action != "status":
+        result = {
+            "live": f"Switched the live session to {found['active_mode'] or found['mode']}.",
+            "next_session": f"Saved {found['next_mode']} for the next session.",
+            "unchanged": "Mode unchanged.",
+        }
+        rows.append(("result", result.get(found["applied"]) or found["message"]))
+    rows += [
+        ("access", "allowed" if found["stealth_allowed"] else "disabled"),
+        ("saved mode", found["mode"]),
+        ("active mode", found["active_mode"] or "no active session"),
+        ("pending", f"{found['next_mode']} for the next session" if found["pending"] else "no"),
+    ]
+    _print_rows(rows)
+    return 0
+
+
 # --- iMessage ----------------------------------------------------------------
 #
 # `cloud imessage`: ask for iMessage on a cloud iPhone, pair the phone with the
@@ -2319,10 +2380,9 @@ _IMESSAGE_VALUES = ("--limit", "--since", "--url", "--note", "--interval", "--di
 
 
 class _Refused(SystemExit):
-    """A `cloud imessage` command that ends before it asks the API anything.
-    Its message is printed as any command error is. The run's cli_event keeps
-    no output of a `cloud` command, so `word` is what it keeps of why: the
-    command's iMessage call is noted with it (see `_imessage`)."""
+    """A command refused before it reaches the phone's endpoint.
+    Its message is printed as any command error is. For iMessage, the run's
+    cli_event records only `word` as the reason (see `_imessage`)."""
 
     def __init__(self, word, message):
         super().__init__(message)
@@ -2331,9 +2391,10 @@ class _Refused(SystemExit):
 
 def _iphone(named):
     """The catalog iPhone a command names: its id or its label, or `ios` when
-    the account has one. A command that names none (None) means `ios`."""
+    the account has one. An omitted name requires exactly one iPhone, even
+    when a phone is literally named 'ios'."""
     phones = [e for e in _catalog(_me()) if e.get("platform") == "ios" and e.get("id")]
-    matches = _match_catalog(phones, "ios" if named is None else named)
+    matches = phones if named is None else _match_catalog(phones, named)
     if len(matches) == 1:
         return matches[0]
     if not phones:
@@ -2862,6 +2923,10 @@ CLI_USAGE = """Usage:
   phone-harness cloud logout | whoami
   phone-harness cloud ls [--json]              the account catalog, with live sessions inlined
                                                (* = the session this process targets)
+  phone-harness cloud stealth [DEVICE] [on|off|status] [--json]
+                                               show or change a cloud iPhone's session mode.
+                                               Use its id or label from cloud ls, or omit DEVICE
+                                               for a single iPhone. Defaults to status
   phone-harness cloud start [PHONE] [--for DURATION] [--no-watch]
                                                PHONE is a catalog id or label, or ios/android
                                                when only one entry has that platform. No PHONE
@@ -2963,7 +3028,8 @@ They may live in a .env file at the repo root or in the agent workspace (never c
 """
 
 _COMMANDS = {"login": _login, "logout": _logout, "whoami": _whoami, "start": _start,
-             "stop": _stop, "ls": _ls, "show": _show, "use": _use, "watch": _watch, "open": _open,
+             "stop": _stop, "ls": _ls, "stealth": _stealth, "show": _show, "use": _use,
+             "watch": _watch, "open": _open,
              "phone": _phone, "keys": _keys, "history": _history,
              "reserve": _reserve, "reservations": _reservations, "imessage": _imessage}
 
@@ -3025,9 +3091,19 @@ def _cloud_parsers():
 
     ls = make("ls", "phone-harness cloud ls [--json]",
               "The account catalog, with a live session inlined on its phone. "
-              "* marks the session this process targets.")
+              "* marks the session this process targets. For iPhones, the saved mode "
+              "can differ from the active mode shown by cloud stealth.")
     ls.add_argument("--json", action="store_true", help="print the rows as JSON")
     parsers["ls"] = ls
+
+    stealth = make(
+        "stealth", STEALTH_USAGE[len("Usage: "):],
+        "Show a cloud iPhone's Stealth access, saved mode and active mode (default: status).\n"
+        "Use on for stealth or off for normal. The change can apply live or at the next\n"
+        "session. Only an administrator can enable access. DEVICE is the id or label\n"
+        "from cloud ls. Omit it when the account has one iPhone.")
+    stealth.add_argument("--json", action="store_true", help="print the API's answer as JSON")
+    parsers["stealth"] = stealth
 
     show = make("show", "phone-harness cloud show [SID] [--json]", "One session in full.")
     show.add_argument("--json", action="store_true", help="print the session as JSON")
