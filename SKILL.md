@@ -337,6 +337,12 @@ disk save, and nothing on this phone for `cloud phone` to wipe.
 An Android session can stay up beside it. Target one with `--session SID`.
 `cloud use SID` only changes the terminal fallback.
 
+**Stealth mode.** `phone-harness cloud stealth [DEVICE] [on|off|status] [--json]`
+defaults to status. Use an id or label from `cloud ls`, or omit it for a
+single iPhone. Only an administrator can grant Stealth access. With access,
+`on` selects stealth and `off` selects normal. Check the active mode before
+reporting a live switch. A pending change applies to the next session.
+
 Length, `ls`, `watch`, and `stop` are the **Cloud phones** commands
 above. An iPhone session reports `billing_mode: disabled`: the subscription covers it, with no per-minute charge. Run scripts as
 plain `phone-harness` (with `--session` when you must pin one).
